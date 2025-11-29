@@ -1,0 +1,332 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0, user-scalable=no">
+    <title>AI 粒子 - 网络修复版</title>
+    <style>
+        body { margin: 0; overflow: hidden; background: #000; font-family: sans-serif; user-select: none; }
+        
+        /* 状态条 */
+        #status-bar {
+            position: fixed; top: 0; left: 0; width: 100%; padding: 10px;
+            background: #222; color: #ffcc00; text-align: center; font-weight: bold;
+            z-index: 2000; border-bottom: 1px solid #444; font-size: 14px;
+        }
+        #status-bar.error { background: #550000; color: #ffaaaa; }
+        #status-bar.success { background: #004400; color: #00ff00; }
+
+        /* 全屏加载遮罩 */
+        #loader-mask {
+            position: fixed; top: 0; left: 0; width: 100%; height: 100%;
+            background: #000; z-index: 1500; display: flex; flex-direction: column;
+            align-items: center; justify-content: center; color: #00f0ff;
+            transition: opacity 0.5s;
+        }
+        .spinner {
+            width: 50px; height: 50px; border: 5px solid #333; border-top: 5px solid #00f0ff;
+            border-radius: 50%; animation: spin 1s linear infinite; margin-bottom: 20px;
+        }
+        @keyframes spin { 100% { transform: rotate(360deg); } }
+
+        /* 画布与视频 */
+        #canvas-container { position: fixed; top: 0; left: 0; width: 100%; height: 100%; z-index: 1; }
+        #debug-canvas { position: fixed; top: 0; left: 0; width: 100%; height: 100%; z-index: 2; opacity: 0.3; pointer-events: none; }
+        /* 视频小窗 (用于调试，可设为opacity:0隐藏) */
+        #video-feed { 
+            position: fixed; bottom: 0; left: 0; width: 120px; z-index: 100; 
+            opacity: 0.8; transform: scaleX(-1); border: 1px solid #fff;
+        }
+
+        /* UI */
+        #ui {
+            position: fixed; top: 60px; right: 20px; width: 200px;
+            background: rgba(20,20,30,0.9); padding: 15px; border-radius: 12px;
+            border: 1px solid rgba(255,255,255,0.2); color: white; z-index: 50;
+        }
+        .btn-row { display: flex; gap: 5px; flex-wrap: wrap; margin-bottom: 10px; }
+        .btn {
+            flex: 1; padding: 8px; background: rgba(255,255,255,0.1); border-radius: 5px;
+            text-align: center; cursor: pointer; border: 1px solid transparent;
+        }
+        .btn.active { background: rgba(0,240,255,0.3); border-color: #00f0ff; }
+        .help { font-size: 12px; color: #aaa; line-height: 1.6; }
+        .help b { color: #fff; }
+    </style>
+    
+    <script type="importmap">
+    { "imports": {
+        "three": "https://unpkg.com/three@0.160.0/build/three.module.js",
+        "three/addons/": "https://unpkg.com/three@0.160.0/examples/jsm/"
+    } }
+    </script>
+    <script src="https://cdn.jsdelivr.net/npm/@mediapipe/hands@0.4.1646424915/hands.js" crossorigin="anonymous"></script>
+    <script src="https://cdn.jsdelivr.net/npm/@mediapipe/drawing_utils/drawing_utils.js" crossorigin="anonymous"></script>
+</head>
+<body>
+
+    <div id="loader-mask">
+        <div class="spinner"></div>
+        <div id="loader-text">第一步：启动摄像头...</div>
+        <div id="loader-sub" style="margin-top:10px; font-size:12px; color:#666;"></div>
+    </div>
+
+    <div id="status-bar">等待系统就绪...</div>
+    
+    <video id="video-feed" playsinline muted autoplay></video>
+    <div id="canvas-container"></div>
+    <canvas id="debug-canvas"></canvas>
+
+    <div id="ui">
+        <div class="btn-row">
+            <div class="btn active" onclick="setShape('heart')">❤️</div>
+            <div class="btn" onclick="setShape('star')">⭐</div>
+            <div class="btn" onclick="setShape('atom')">⚛️</div>
+            <div class="btn" onclick="setShape('cube')">🎲</div>
+        </div>
+        <div class="help">
+            <b>单手控制：</b><br>
+            ✋ 移动 ➜ 旋转视角<br>
+            👌 捏合 ➜ 缩放大小<br>
+            ✊ 握拳 ➜ 粒子爆炸
+        </div>
+    </div>
+
+<script type="module">
+import * as THREE from 'three';
+import { EffectComposer } from 'three/addons/postprocessing/EffectComposer.js';
+import { RenderPass } from 'three/addons/postprocessing/RenderPass.js';
+import { UnrealBloomPass } from 'three/addons/postprocessing/UnrealBloomPass.js';
+
+// --- 系统检测与日志 ---
+const statusEl = document.getElementById('status-bar');
+const loaderText = document.getElementById('loader-text');
+const loaderSub = document.getElementById('loader-sub');
+const loaderMask = document.getElementById('loader-mask');
+
+function log(msg, type='normal') {
+    statusEl.innerText = msg;
+    if(type==='err') statusEl.className = 'error';
+    else if(type==='ok') statusEl.className = 'success';
+    else statusEl.className = '';
+    console.log(`[System] ${msg}`);
+}
+
+// 超时警告
+setTimeout(() => {
+    if (loaderMask.style.display !== 'none') {
+        loaderText.style.color = 'red';
+        loaderText.innerText = "加载超时：网络可能无法连接 CDN";
+        loaderSub.innerHTML = "MediaPipe模型文件较大(约10MB)<br>建议开启 VPN 或检查网络控制台(F12)";
+    }
+}, 12000); // 12秒后报错
+
+// --- 1. Three.js 场景构建 ---
+const scene = new THREE.Scene();
+const camera = new THREE.PerspectiveCamera(75, window.innerWidth/window.innerHeight, 0.1, 100);
+const renderer = new THREE.WebGLRenderer({ powerPreference: "high-performance", antialias: false });
+renderer.setSize(window.innerWidth, window.innerHeight);
+document.getElementById('canvas-container').appendChild(renderer.domElement);
+
+const composer = new EffectComposer(renderer);
+composer.addPass(new RenderPass(scene, camera));
+composer.addPass(new UnrealBloomPass(new THREE.Vector2(window.innerWidth, window.innerHeight), 1.5, 0.4, 0.85));
+
+// 粒子系统
+const CNT = 6000;
+const geo = new THREE.BufferGeometry();
+const pos = new Float32Array(CNT*3);
+const col = new Float32Array(CNT*3);
+const targets = new Float32Array(CNT*3);
+const vels = new Float32Array(CNT*3);
+
+for(let i=0; i<CNT; i++) {
+    pos[i*3] = (Math.random()-0.5)*10;
+    pos[i*3+1] = (Math.random()-0.5)*10;
+    pos[i*3+2] = (Math.random()-0.5)*10;
+    col[i*3]=1; col[i*3+1]=0.2; col[i*3+2]=0.5;
+    vels[i*3] = (Math.random()-0.5)*0.05;
+    vels[i*3+1] = (Math.random()-0.5)*0.05;
+    vels[i*3+2] = (Math.random()-0.5)*0.05;
+}
+geo.setAttribute('position', new THREE.BufferAttribute(pos, 3));
+geo.setAttribute('color', new THREE.BufferAttribute(col, 3));
+const particles = new THREE.Points(geo, new THREE.PointsMaterial({ size: 0.12, vertexColors: true, blending: THREE.AdditiveBlending, depthWrite: false, transparent: true, opacity: 0.8 }));
+scene.add(particles);
+
+// 状态管理
+const STATE = { mode: 'converge', scale: 1.0, rotX: 0, rotY: 0, tScale: 1.0, tRotX: 0, tRotY: 0 };
+
+// 形状设置
+window.setShape = function(type) {
+    let idx = 0;
+    const set = (x,y,z) => { if(idx<CNT) { targets[idx*3]=x; targets[idx*3+1]=y; targets[idx*3+2]=z; idx++; }};
+    document.querySelectorAll('.btn').forEach(b => b.classList.remove('active'));
+    if(event) event.target.classList.add('active');
+
+    if(type === 'heart') {
+        for(let i=0; i<CNT; i++) {
+            const t = Math.random()*Math.PI*2;
+            const x = 16*Math.pow(Math.sin(t),3);
+            const y = 13*Math.cos(t)-5*Math.cos(2*t)-2*Math.cos(3*t)-Math.cos(4*t);
+            set(x*0.15, y*0.15, (Math.random()-0.5)*2);
+        }
+    } else if(type === 'cube') {
+        for(let i=0; i<CNT; i++) set((Math.random()-0.5)*5, (Math.random()-0.5)*5, (Math.random()-0.5)*5);
+    } else if(type === 'atom') {
+        for(let i=0; i<CNT; i++) {
+            const r = 2.5; const t = Math.random()*Math.PI*2;
+            if(i%3==0) set(r*Math.cos(t), r*Math.sin(t), 0);
+            else if(i%3==1) set(r*Math.cos(t), r*Math.sin(t)*0.5, r*Math.sin(t)*0.8);
+            else set(0,0,0);
+        }
+    } else { // star
+        for(let i=0; i<CNT; i++) {
+            const a = Math.random()*Math.PI*2;
+            const r = 3 + 1.5*Math.sin(5*a);
+            set(r*Math.cos(a), r*Math.sin(a), (Math.random()-0.5));
+        }
+    }
+    while(idx<CNT) set(0,0,0);
+    // 切换特效
+    STATE.mode = 'disperse';
+    setTimeout(() => STATE.mode = 'converge', 300);
+};
+setShape('heart');
+
+// 渲染循环
+function animate() {
+    requestAnimationFrame(animate);
+    STATE.scale += (STATE.tScale - STATE.scale) * 0.1;
+    STATE.rotX += (STATE.tRotX - STATE.rotX) * 0.1;
+    STATE.rotY += (STATE.tRotY - STATE.rotY) * 0.1;
+
+    camera.position.x = 12 * Math.sin(STATE.rotX);
+    camera.position.z = 12 * Math.cos(STATE.rotX);
+    camera.position.y = 8 * Math.sin(STATE.rotY);
+    camera.lookAt(0,0,0);
+    particles.scale.setScalar(STATE.scale);
+
+    const pa = geo.attributes.position.array;
+    for(let i=0; i<CNT; i++) {
+        const ix = i*3;
+        if(STATE.mode === 'converge') {
+            pa[ix] += (targets[ix]-pa[ix])*0.08;
+            pa[ix+1] += (targets[ix+1]-pa[ix+1])*0.08;
+            pa[ix+2] += (targets[ix+2]-pa[ix+2])*0.08;
+        } else {
+            pa[ix] += vels[ix]*5; pa[ix+1] += vels[ix+1]*5; pa[ix+2] += vels[ix+2]*5;
+            if(Math.abs(pa[ix])>10) vels[ix]*=-1;
+        }
+    }
+    geo.attributes.position.needsUpdate = true;
+    composer.render();
+}
+animate();
+
+// --- 2. MediaPipe 初始化 (重点修复) ---
+const videoElement = document.getElementById('video-feed');
+const debugCanvas = document.getElementById('debug-canvas');
+const debugCtx = debugCanvas.getContext('2d');
+let isModelLoaded = false;
+
+// 配置 Hands
+const hands = new Hands({
+    locateFile: (file) => {
+        // 使用指定版本的 CDN 完整路径，防止路径重定向错误
+        return `https://cdn.jsdelivr.net/npm/@mediapipe/hands@0.4.1646424915/${file}`;
+    }
+});
+
+hands.setOptions({
+    maxNumHands: 1,
+    modelComplexity: 1,
+    minDetectionConfidence: 0.5,
+    minTrackingConfidence: 0.5
+});
+
+hands.onResults(onResults);
+
+// 手势处理
+function onResults(results) {
+    // 第一次成功回调时，隐藏加载层
+    if (!isModelLoaded) {
+        isModelLoaded = true;
+        loaderMask.style.opacity = 0;
+        setTimeout(() => loaderMask.style.display = 'none', 500);
+        log("系统就绪：请举起单手操作", "ok");
+    }
+
+    debugCanvas.width = window.innerWidth;
+    debugCanvas.height = window.innerHeight;
+    debugCtx.clearRect(0,0,debugCanvas.width, debugCanvas.height);
+
+    if (results.multiHandLandmarks && results.multiHandLandmarks.length > 0) {
+        const lm = results.multiHandLandmarks[0];
+        drawConnectors(debugCtx, lm, HAND_CONNECTIONS, {color: '#00f0ff', lineWidth: 2});
+        drawLandmarks(debugCtx, lm, {color: '#ffffff', radius: 2});
+
+        // 交互映射
+        // 1. 旋转 (手掌中心)
+        const palmX = lm[9].x; 
+        const palmY = lm[9].y;
+        STATE.tRotX = (0.5 - palmX) * 3.5; 
+        STATE.tRotY = (0.5 - palmY) * 2.5;
+
+        // 2. 缩放 (拇指-食指)
+        const d = Math.hypot(lm[4].x - lm[8].x, lm[4].y - lm[8].y);
+        const s = Math.max(0, Math.min(1, (d - 0.02) / 0.15));
+        STATE.tScale = 0.5 + s * 1.5;
+
+        // 3. 爆炸 (指尖归拢)
+        const fist = Math.hypot(lm[8].x - lm[0].x, lm[8].y - lm[0].y);
+        if (fist < 0.25) STATE.mode = 'disperse';
+        else STATE.mode = 'converge';
+    }
+}
+
+// 启动流程
+async function startApp() {
+    try {
+        log("正在请求摄像头...");
+        const stream = await navigator.mediaDevices.getUserMedia({
+            video: { width: 320, height: 240, facingMode: "user" }
+        });
+        videoElement.srcObject = stream;
+        
+        await new Promise(resolve => videoElement.onloadedmetadata = resolve);
+        videoElement.play();
+        
+        loaderText.innerText = "第二步：下载 AI 模型 (约10MB)...";
+        loaderSub.innerText = "请耐心等待，取决于网络速度";
+        log("摄像头已启动，正在加载模型...");
+
+        // 开始检测循环
+        async function detectionLoop() {
+            if (videoElement.readyState >= 2) {
+                await hands.send({image: videoElement});
+            }
+            requestAnimationFrame(detectionLoop);
+        }
+        detectionLoop();
+
+    } catch (err) {
+        console.error(err);
+        loaderText.innerText = "错误：无法启动摄像头";
+        loaderSub.innerText = "请确保允许权限，并使用 HTTPS 或 Localhost";
+        log("摄像头启动失败", "err");
+    }
+}
+
+startApp();
+
+// 窗口调整
+window.onresize = () => {
+    camera.aspect = window.innerWidth/window.innerHeight;
+    camera.updateProjectionMatrix();
+    renderer.setSize(window.innerWidth, window.innerHeight);
+    composer.setSize(window.innerWidth, window.innerHeight);
+};
+</script>
+</body>
+</html>
